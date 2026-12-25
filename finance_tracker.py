@@ -1,534 +1,675 @@
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel
-from typing import Optional
-import sqlite3
+"""FinVault — personal savings and expense tracker. Run: python finance_tracker.py"""
+import base64
 import csv
+import hashlib
+import hmac
 import io
+import os
+import re
+import secrets
+import sys
+import time
+from datetime import date, datetime, timezone
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from typing import Literal, Optional
 
-app = FastAPI()
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
-def init_db():
-    conn = sqlite3.connect("finance.db")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS transactions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            amount REAL NOT NULL,
-            category TEXT NOT NULL,
-            type TEXT NOT NULL,
-            date TEXT NOT NULL
-        )
-    """)
-    conn.commit()
-    conn.close()
+import db
+import finance
+import reports
 
-def get_db():
-    conn = sqlite3.connect("finance.db")
-    conn.row_factory = sqlite3.Row
-    return conn
+if (os.environ.get("RENDER") or os.environ.get("VERCEL")) and not db.IS_PG:
+    sys.exit("DATABASE_URL is not set. This host does not keep local files, so FinVault "
+             "refuses to start without a PostgreSQL database.")
 
-class Transaction(BaseModel):
-    title: str
-    amount: float
-    category: str
-    type: str
+db.init_db()
+app = FastAPI(title="FinVault", docs_url=None, redoc_url=None, openapi_url=None)
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+COOKIE = "finvault_session"
+
+DEFAULT_CATEGORIES = {
+    "income": ["Salary", "Freelance", "Business", "Interest", "Gift", "Other"],
+    "expense": ["Food", "Shopping", "Travel", "Education", "Entertainment", "Bills",
+                "Healthcare", "Rent", "Other"],
+    "savings": ["Savings Deposit", "Emergency Fund", "Investment", "Other"],
+    "withdrawal": ["Savings Withdrawal", "Other"],
+}
+
+
+# ---------- security ----------
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    # Browsers will not let another site add this header without permission, which blocks CSRF.
+    if (request.url.path.startswith("/api/") and request.method not in ("GET", "HEAD")
+            and request.headers.get("x-requested-with") != "finvault"):
+        return JSONResponse({"detail": "Request blocked."}, status_code=403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'")
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    salt = salt or secrets.token_bytes(16)
+    key = hashlib.scrypt(password.encode(), salt=salt, n=2 ** 14, r=8, p=1, dklen=32)
+    return base64.b64encode(salt).decode() + "$" + base64.b64encode(key).decode()
+
+
+def check_password(password: str, stored: str) -> bool:
+    salt = base64.b64decode(stored.split("$")[0])
+    return hmac.compare_digest(hash_password(password, salt), stored)
+
+
+DUMMY_HASH = hash_password("not-a-real-password")
+
+
+def require_strong(password: str):
+    if len(password) < 8 or len(password) > 128 or not re.search(r"[A-Za-z]", password) or not re.search(r"\d", password):
+        raise HTTPException(422, "Password needs at least 8 characters, with letters and numbers.")
+
+
+def token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+def start_session(request: Request, response: Response, c, user_id: int, remember: bool):
+    token = secrets.token_urlsafe(32)
+    lifetime = 30 * 86400 if remember else 86400
+    now = int(time.time())
+    c.execute("DELETE FROM fv_sessions WHERE expires_at < ?", (now,))
+    c.execute("INSERT INTO fv_sessions (token_hash, user_id, expires_at) VALUES (?,?,?)",
+              (token_hash(token), user_id, now + lifetime))
+    secure = request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    response.set_cookie(COOKIE, token, max_age=lifetime if remember else None, httponly=True,
+                        samesite="lax", secure=secure, path="/")
+
+
+def current_user(request: Request) -> dict:
+    token = request.cookies.get(COOKIE)
+    if token:
+        with db.connect() as c:
+            user = c.one("SELECT u.* FROM fv_sessions s JOIN fv_users u ON u.id = s.user_id "
+                         "WHERE s.token_hash = ? AND s.expires_at > ?", (token_hash(token), int(time.time())))
+        if user:
+            return user
+    raise HTTPException(401, "Please sign in.")
+
+
+# ---------- input helpers ----------
+
+def paise(value, *, allow_zero=False, allow_negative=False, label="Amount") -> int:
+    try:
+        d = Decimal(str(value).strip().replace(",", ""))
+        if not d.is_finite():
+            raise InvalidOperation
+        d = d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, ValueError):
+        raise HTTPException(422, f"{label} must be a number.")
+    if abs(d) > Decimal("10000000000"):
+        raise HTTPException(422, f"{label} is too large.")
+    if d < 0 and not allow_negative:
+        raise HTTPException(422, f"{label} cannot be negative.")
+    if d == 0 and not allow_zero:
+        raise HTTPException(422, f"{label} must be more than zero.")
+    return int(d * 100)
+
+
+def valid_date(value: str) -> str:
+    try:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value or ""):
+            raise ValueError
+        d = date.fromisoformat(value)
+    except ValueError:
+        raise HTTPException(422, "Enter a valid date.")
+    if not 1970 <= d.year <= 2100:
+        raise HTTPException(422, "Year must be between 1970 and 2100.")
+    return value
+
+
+def valid_month(value: str) -> str:
+    valid_date(f"{value}-01")
+    return value
+
+
+def text(value: Optional[str], limit: int) -> str:
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", value or "").strip()[:limit]
+
+
+def all_rows(c, user_id):
+    return c.all("SELECT * FROM fv_transactions WHERE user_id = ? ORDER BY date DESC, id DESC", (user_id,))
+
+
+def public_tx(r):
+    return {k: r[k] for k in ("id", "type", "amount", "category", "date", "description", "method", "goal_id")}
+
+
+# ---------- accounts ----------
+
+class Register(BaseModel):
+    name: str = Field(max_length=80)
+    email: str = Field(max_length=200)
+    password: str = Field(max_length=128)
+
+
+class Login(BaseModel):
+    email: str = Field(max_length=200)
+    password: str = Field(max_length=128)
+    remember: bool = True
+
+
+def profile(u):
+    return {k: u[k] for k in ("name", "email", "opening_balance", "opening_savings", "default_target")}
+
+
+@app.post("/api/auth/register")
+def register(body: Register, request: Request, response: Response):
+    name, email = text(body.name, 80), body.email.strip().lower()
+    if not name:
+        raise HTTPException(422, "Enter your name.")
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        raise HTTPException(422, "Enter a valid email address.")
+    require_strong(body.password)
+    with db.connect() as c:
+        row = c.one("INSERT INTO fv_users (email, name, password_hash, created_at) VALUES (?,?,?,?) "
+                    "ON CONFLICT (email) DO NOTHING RETURNING id",
+                    (email, name, hash_password(body.password), datetime.now(timezone.utc).isoformat()))
+        if not row:
+            raise HTTPException(409, "An account with this email already exists.")
+        start_session(request, response, c, row["id"], True)
+    return {"ok": True}
+
+
+@app.post("/api/auth/login")
+def login(body: Login, request: Request, response: Response):
+    email = body.email.strip().lower()
+    now = int(time.time())
+    # Failures are kept in the database so the limit holds across server instances and restarts.
+    with db.connect() as c:
+        c.execute("DELETE FROM fv_login_failures WHERE at < ?", (now - 900,))
+        failures = c.one("SELECT COUNT(*) AS n FROM fv_login_failures WHERE email = ?", (email,))["n"]
+        if failures >= 8:
+            raise HTTPException(429, "Too many failed attempts. Try again in 15 minutes.")
+        user = c.one("SELECT * FROM fv_users WHERE email = ?", (email,))
+        ok = check_password(body.password, user["password_hash"] if user else DUMMY_HASH) and bool(user)
+        if ok:
+            c.execute("DELETE FROM fv_login_failures WHERE email = ?", (email,))
+            start_session(request, response, c, user["id"], body.remember)
+        else:
+            c.execute("INSERT INTO fv_login_failures (email, at) VALUES (?,?)", (email, now))
+    if not ok:  # raised after the block so the failure record is committed
+        raise HTTPException(401, "Email or password is incorrect.")
+    return {"ok": True}
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response):
+    token = request.cookies.get(COOKIE)
+    if token:
+        with db.connect() as c:
+            c.execute("DELETE FROM fv_sessions WHERE token_hash = ?", (token_hash(token),))
+    response.delete_cookie(COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(user=Depends(current_user)):
+    return profile(user)
+
+
+class SettingsIn(BaseModel):
+    name: Optional[str] = None
+    opening_balance: Optional[str | float] = None
+    opening_savings: Optional[str | float] = None
+    default_target: Optional[str | float] = None
+
+
+@app.put("/api/me")
+def update_me(body: SettingsIn, user=Depends(current_user)):
+    changes = {}
+    if body.name is not None:
+        changes["name"] = text(body.name, 80)
+        if not changes["name"]:
+            raise HTTPException(422, "Enter your name.")
+    if body.opening_balance is not None:
+        changes["opening_balance"] = paise(body.opening_balance, allow_zero=True, allow_negative=True,
+                                           label="Opening balance")
+    if body.opening_savings is not None:
+        changes["opening_savings"] = paise(body.opening_savings, allow_zero=True, label="Opening savings")
+    if body.default_target is not None:
+        changes["default_target"] = paise(body.default_target, allow_zero=True, label="Savings target")
+    if changes:
+        with db.connect() as c:
+            c.lock_user(user["id"])
+            for key, value in changes.items():  # keys come from the fixed list above
+                c.execute(f"UPDATE fv_users SET {key} = ? WHERE id = ?", (value, user["id"]))
+            check_savings(c, user["id"])
+    return {"ok": True}
+
+
+class PasswordIn(BaseModel):
+    current: str = Field(max_length=128)
+    new: str = Field(max_length=128)
+
+
+@app.put("/api/password")
+def change_password(body: PasswordIn, request: Request, response: Response, user=Depends(current_user)):
+    if not check_password(body.current, user["password_hash"]):
+        raise HTTPException(422, "Current password is incorrect.")
+    require_strong(body.new)
+    with db.connect() as c:
+        c.execute("UPDATE fv_users SET password_hash = ? WHERE id = ?", (hash_password(body.new), user["id"]))
+        c.execute("DELETE FROM fv_sessions WHERE user_id = ?", (user["id"],))  # sign out other devices
+        start_session(request, response, c, user["id"], True)
+    return {"ok": True}
+
+
+# ---------- transactions ----------
+
+class TxIn(BaseModel):
+    type: Literal["income", "expense", "savings", "withdrawal"]
+    amount: str | float
+    category: str = Field(max_length=60)
     date: str
+    description: str = Field("", max_length=300)
+    method: str = Field("", max_length=40)
+    goal_id: Optional[int] = None
+    client_key: Optional[str] = Field(None, max_length=64)
 
-@app.get("/transactions")
-def get_transactions(month: Optional[str] = Query(None)):
-    conn = get_db()
-    if month:
-        rows = conn.execute(
-            "SELECT * FROM transactions WHERE strftime('%Y-%m', date) = ? ORDER BY date DESC",
-            (month,)
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM transactions ORDER BY date DESC").fetchall()
-    conn.close()
-    return [dict(r) for r in rows]
 
-@app.post("/transactions")
-def add_transaction(t: Transaction):
-    conn = get_db()
-    cursor = conn.execute(
-        "INSERT INTO transactions (title, amount, category, type, date) VALUES (?,?,?,?,?)",
-        (t.title, t.amount, t.category, t.type, t.date)
-    )
-    conn.commit()
-    conn.close()
-    return {"message": "Added", "id": cursor.lastrowid}
+def check_savings(c, user_id):
+    """Reject any change that would leave savings, or a goal, below zero."""
+    user = c.one("SELECT * FROM fv_users WHERE id = ?", (user_id,))
+    rows = all_rows(c, user_id)
+    if finance.balances(user, rows)["savings"] < 0:
+        raise HTTPException(422, "This would take your savings balance below zero.")
+    goals = c.all("SELECT * FROM fv_goals WHERE user_id = ?", (user_id,))
+    for g in goals:
+        if goal_saved(g, rows) < 0:
+            raise HTTPException(422, f"This would take the goal “{g['name']}” below zero.")
+    if sum(g["starting"] for g in goals) > user["opening_savings"]:
+        raise HTTPException(422, "Goals' “already saved” amounts add up to more than your opening savings "
+                                 "balance. Raise it in Settings, or lower the amount.")
 
-@app.delete("/transactions/{tid}")
-def delete_transaction(tid: int):
-    conn = get_db()
-    conn.execute("DELETE FROM transactions WHERE id = ?", (tid,))
-    conn.commit()
-    conn.close()
-    return {"message": "Deleted"}
 
-@app.get("/summary")
-def get_summary(month: Optional[str] = Query(None)):
-    conn = get_db()
-    if month:
-        rows = conn.execute(
-            "SELECT * FROM transactions WHERE strftime('%Y-%m', date) = ?",
-            (month,)
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM transactions").fetchall()
-    conn.close()
-    income = sum(r["amount"] for r in rows if r["type"] == "income")
-    expense = sum(r["amount"] for r in rows if r["type"] == "expense")
-    return {"income": income, "expense": expense, "balance": income - expense}
+def clean_tx(c, user_id, body: TxIn):
+    category = text(body.category, 40)
+    if not category:
+        raise HTTPException(422, "Choose a category.")
+    goal_id = body.goal_id if body.type in ("savings", "withdrawal") else None
+    if goal_id is not None and not c.one("SELECT id FROM fv_goals WHERE id = ? AND user_id = ?", (goal_id, user_id)):
+        raise HTTPException(404, "Goal not found.")
+    return (body.type, paise(body.amount), category, valid_date(body.date),
+            text(body.description, 200) or category, text(body.method, 30), goal_id)
 
-@app.get("/export")
-def export_csv(month: Optional[str] = Query(None)):
-    conn = get_db()
-    if month:
-        rows = conn.execute(
-            "SELECT * FROM transactions WHERE strftime('%Y-%m', date) = ? ORDER BY date DESC",
-            (month,)
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM transactions ORDER BY date DESC").fetchall()
-    conn.close()
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(["ID", "Title", "Amount", "Category", "Type", "Date"])
-    for r in rows:
-        writer.writerow([r["id"], r["title"], r["amount"], r["category"], r["type"], r["date"]])
-    output.seek(0)
-    filename = f"transactions_{month}.csv" if month else "transactions_all.csv"
-    return StreamingResponse(
-        io.BytesIO(output.getvalue().encode()),
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename={filename}"}
-    )
 
-@app.get("/months")
-def get_months():
-    conn = get_db()
-    rows = conn.execute(
-        "SELECT DISTINCT strftime('%Y-%m', date) as month FROM transactions ORDER BY month DESC"
-    ).fetchall()
-    conn.close()
-    return [r["month"] for r in rows]
+def remember_category(c, user_id, type_, name):
+    if name not in DEFAULT_CATEGORIES[type_]:
+        c.execute("INSERT INTO fv_categories (user_id, type, name) VALUES (?,?,?) "
+                  "ON CONFLICT (user_id, type, name) DO NOTHING", (user_id, type_, name))
 
-@app.get("/", response_class=HTMLResponse)
-def dashboard():
-    return """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Finance Tracker</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-<style>
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { font-family: 'Segoe UI', sans-serif; background: #0f0f1a; color: #e0e0e0; min-height: 100vh; }
-header {
-  background: linear-gradient(135deg, #1a1a2e, #16213e);
-  padding: 20px 40px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  border-bottom: 1px solid #2a2a4a;
-}
-header h1 { font-size: 24px; color: #a78bfa; font-weight: 600; letter-spacing: 1px; }
-.header-right { display: flex; align-items: center; gap: 12px; }
-header span { font-size: 13px; color: #666; }
-.month-select {
-  background: #1a1a2e;
-  border: 1px solid #2a2a4a;
-  border-radius: 8px;
-  padding: 7px 12px;
-  color: #a78bfa;
-  font-size: 13px;
-  outline: none;
-  cursor: pointer;
-}
-.month-select:focus { border-color: #a78bfa; }
-.export-btn {
-  background: linear-gradient(135deg, #065f46, #34d399);
-  border: none;
-  border-radius: 8px;
-  padding: 7px 14px;
-  color: white;
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-  transition: opacity 0.2s;
-}
-.export-btn:hover { opacity: 0.85; }
-.container { max-width: 1100px; margin: 0 auto; padding: 30px 20px; }
-.filter-bar {
-  background: #1a1a2e;
-  border: 1px solid #2a2a4a;
-  border-radius: 12px;
-  padding: 14px 20px;
-  margin-bottom: 24px;
-  display: flex;
-  align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-}
-.filter-bar span { font-size: 12px; color: #888; text-transform: uppercase; letter-spacing: 1px; }
-.filter-pill {
-  padding: 6px 16px;
-  border-radius: 20px;
-  font-size: 12px;
-  font-weight: 500;
-  cursor: pointer;
-  border: 1px solid #2a2a4a;
-  background: transparent;
-  color: #888;
-  transition: all 0.2s;
-}
-.filter-pill:hover { border-color: #a78bfa; color: #a78bfa; }
-.filter-pill.active { background: #a78bfa; color: white; border-color: #a78bfa; }
-.cards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-bottom: 30px; }
-.card {
-  background: #1a1a2e;
-  border-radius: 16px;
-  padding: 24px;
-  border: 1px solid #2a2a4a;
-  transition: transform 0.2s;
-}
-.card:hover { transform: translateY(-4px); }
-.card .label { font-size: 12px; color: #888; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 10px; }
-.card .value { font-size: 32px; font-weight: 700; }
-.card.income .value { color: #34d399; }
-.card.expense .value { color: #f87171; }
-.card.balance .value { color: #a78bfa; }
-.card .icon { font-size: 28px; float: right; margin-top: -10px; }
-.card .sub { font-size: 11px; color: #555; margin-top: 8px; }
-.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 30px; }
-.panel {
-  background: #1a1a2e;
-  border-radius: 16px;
-  padding: 24px;
-  border: 1px solid #2a2a4a;
-}
-.panel h2 { font-size: 15px; color: #a78bfa; margin-bottom: 20px; font-weight: 500; }
-.form-group { margin-bottom: 14px; }
-.form-group label { font-size: 12px; color: #888; display: block; margin-bottom: 6px; }
-.form-group input, .form-group select {
-  width: 100%;
-  background: #0f0f1a;
-  border: 1px solid #2a2a4a;
-  border-radius: 8px;
-  padding: 10px 14px;
-  color: #e0e0e0;
-  font-size: 14px;
-  outline: none;
-  transition: border 0.2s;
-}
-.form-group input:focus, .form-group select:focus { border-color: #a78bfa; }
-.btn {
-  width: 100%;
-  padding: 12px;
-  background: linear-gradient(135deg, #7c3aed, #a78bfa);
-  border: none;
-  border-radius: 10px;
-  color: white;
-  font-size: 14px;
-  font-weight: 600;
-  cursor: pointer;
-  margin-top: 6px;
-  transition: opacity 0.2s;
-}
-.btn:hover { opacity: 0.85; }
-.tx-list { max-height: 340px; overflow-y: auto; }
-.tx-item {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: 12px 0;
-  border-bottom: 1px solid #1e1e3a;
-}
-.tx-item:last-child { border-bottom: none; }
-.tx-left .tx-title { font-size: 14px; font-weight: 500; }
-.tx-left .tx-meta { font-size: 11px; color: #666; margin-top: 2px; }
-.tx-right { text-align: right; }
-.tx-amount { font-size: 15px; font-weight: 600; }
-.tx-amount.income { color: #34d399; }
-.tx-amount.expense { color: #f87171; }
-.tx-delete {
-  font-size: 11px;
-  margin-top: 3px;
-  display: block;
-  background: none;
-  border: none;
-  color: #f87171;
-  cursor: pointer;
-}
-.tx-delete:hover { color: #ff5555; }
-.tag {
-  display: inline-block;
-  font-size: 10px;
-  padding: 2px 8px;
-  border-radius: 20px;
-  margin-top: 4px;
-  font-weight: 500;
-}
-.tag-income { background: #064e3b; color: #34d399; }
-.tag-expense { background: #450a0a; color: #f87171; }
-.empty { color: #555; font-size: 13px; text-align: center; padding: 30px 0; }
-::-webkit-scrollbar { width: 4px; }
-::-webkit-scrollbar-track { background: #1a1a2e; }
-::-webkit-scrollbar-thumb { background: #3a3a5a; border-radius: 4px; }
-</style>
-</head>
-<body>
-<header>
-  <h1>&#x1F4B0; Finance Tracker</h1>
-  <div class="header-right">
-    <select class="month-select" id="month-filter" onchange="applyMonthFilter()">
-      <option value="">All Time</option>
-    </select>
-    <button class="export-btn" onclick="exportCSV()">&#x2B07; Export CSV</button>
-    <span id="date-display"></span>
-  </div>
-</header>
-<div class="container">
-  <div class="filter-bar">
-    <span>Filter:</span>
-    <button class="filter-pill active" onclick="setFilter('all', this)">All</button>
-    <button class="filter-pill" onclick="setFilter('income', this)">Income only</button>
-    <button class="filter-pill" onclick="setFilter('expense', this)">Expenses only</button>
-  </div>
-  <div class="cards">
-    <div class="card income">
-      <div class="label">Total Income</div>
-      <span class="icon">&#x1F4C8;</span>
-      <div class="value" id="total-income">&#x20B9;0</div>
-      <div class="sub" id="income-count">0 transactions</div>
-    </div>
-    <div class="card expense">
-      <div class="label">Total Expenses</div>
-      <span class="icon">&#x1F4C9;</span>
-      <div class="value" id="total-expense">&#x20B9;0</div>
-      <div class="sub" id="expense-count">0 transactions</div>
-    </div>
-    <div class="card balance">
-      <div class="label">Net Balance</div>
-      <span class="icon">&#x1F48E;</span>
-      <div class="value" id="net-balance">&#x20B9;0</div>
-      <div class="sub" id="balance-label">&#x2014;</div>
-    </div>
-  </div>
-  <div class="grid2">
-    <div class="panel">
-      <h2>Add Transaction</h2>
-      <div class="form-group">
-        <label>Title</label>
-        <input type="text" id="title" placeholder="e.g. Salary, Rent...">
-      </div>
-      <div class="form-group">
-        <label>Amount (&#x20B9;)</label>
-        <input type="number" id="amount" placeholder="0.00">
-      </div>
-      <div class="form-group">
-        <label>Category</label>
-        <select id="category">
-          <option>Salary</option>
-          <option>Food</option>
-          <option>Transport</option>
-          <option>Shopping</option>
-          <option>Bills</option>
-          <option>Entertainment</option>
-          <option>Health</option>
-          <option>Other</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label>Type</label>
-        <select id="type">
-          <option value="income">Income</option>
-          <option value="expense">Expense</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label>Date</label>
-        <input type="date" id="date">
-      </div>
-      <button class="btn" onclick="addTransaction()">+ Add Transaction</button>
-    </div>
-    <div class="panel">
-      <h2>Spending Chart</h2>
-      <canvas id="chart" height="260"></canvas>
-    </div>
-  </div>
-  <div class="panel">
-    <h2>Transactions <span id="tx-count" style="color:#555;font-size:12px;font-weight:400;"></span></h2>
-    <div class="tx-list" id="tx-list">
-      <p class="empty">No transactions yet.</p>
-    </div>
-  </div>
-</div>
-<script>
-const today = new Date();
-document.getElementById("date").valueAsDate = today;
-document.getElementById("date-display").textContent = today.toDateString();
 
-let chart;
-let currentMonth = "";
-let currentFilter = "all";
-let allTransactions = [];
+def insert_tx(c, user_id, values, client_key=None):
+    row = c.one("INSERT INTO fv_transactions (user_id, type, amount, category, date, description, method, "
+                "goal_id, client_key, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT (user_id, client_key) DO NOTHING RETURNING id",
+                (user_id, *values, client_key, datetime.now(timezone.utc).isoformat()))
+    return row["id"] if row else None
 
-// ── helper: format with Indian Rupee symbol + en-IN locale ──
-function inr(amount) {
-  return "\u20B9" + amount.toLocaleString('en-IN');
-}
 
-async function loadMonths() {
-  const months = await fetch("/months").then(r => r.json());
-  const sel = document.getElementById("month-filter");
-  months.forEach(m => {
-    const opt = document.createElement("option");
-    opt.value = m;
-    const [y, mo] = m.split("-");
-    const d = new Date(y, mo - 1);
-    opt.textContent = d.toLocaleString("default", { month: "long", year: "numeric" });
-    sel.appendChild(opt);
-  });
-}
+@app.get("/api/transactions")
+def list_transactions(user=Depends(current_user), start: str = Query("", alias="from"), to: str = "",
+                      type: str = "", category: str = "", q: str = "", page: int = 1, size: int = 25):
+    where, params = ["user_id = ?"], [user["id"]]
+    for cond, value in (("date >= ?", start and valid_date(start)), ("date <= ?", to and valid_date(to)),
+                        ("type = ?", type), ("category = ?", category)):
+        if value:
+            where.append(cond)
+            params.append(value)
+    if q.strip():
+        like = "%" + q.strip().lower().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        where.append("(lower(description) LIKE ? ESCAPE '!' OR lower(category) LIKE ? ESCAPE '!' "
+                     "OR lower(method) LIKE ? ESCAPE '!')")
+        params += [like] * 3
+    with db.connect() as c:
+        rows = c.all(f"SELECT * FROM fv_transactions WHERE {' AND '.join(where)} ORDER BY date DESC, id DESC",
+                     params)
+    size = min(max(size, 1), 200)
+    pages = max(1, -(-len(rows) // size))
+    page = min(max(page, 1), pages)
+    shown = rows[(page - 1) * size: page * size]
+    days = {r["date"] for r in shown}
+    day_totals = {d: finance.totals([r for r in rows if r["date"] == d]) for d in days}
+    return {"items": [public_tx(r) for r in shown], "total": len(rows), "page": page, "pages": pages,
+            "size": size, "totals": finance.totals(rows), "day_totals": day_totals}
 
-async function loadData() {
-  const url = currentMonth ? `?month=${currentMonth}` : "";
-  const [summary, transactions] = await Promise.all([
-    fetch("/summary" + url).then(r => r.json()),
-    fetch("/transactions" + url).then(r => r.json())
-  ]);
-  allTransactions = transactions;
 
-  // ── FIXED: use inr() for all currency values ──
-  document.getElementById("total-income").textContent = inr(summary.income);
-  document.getElementById("total-expense").textContent = inr(summary.expense);
-  document.getElementById("net-balance").textContent = inr(summary.balance);
+@app.post("/api/transactions")
+def add_transaction(body: TxIn, user=Depends(current_user)):
+    with db.connect() as c:
+        c.lock_user(user["id"])
+        values = clean_tx(c, user["id"], body)
+        new_id = insert_tx(c, user["id"], values, body.client_key or None)
+        if new_id is None:  # same form submitted twice
+            return {"ok": True, "duplicate": True}
+        remember_category(c, user["id"], body.type, values[2])
+        check_savings(c, user["id"])
+    return {"ok": True, "id": new_id}
 
-  const incomeCount = transactions.filter(t => t.type === "income").length;
-  const expenseCount = transactions.filter(t => t.type === "expense").length;
-  document.getElementById("income-count").textContent = incomeCount + " transactions";
-  document.getElementById("expense-count").textContent = expenseCount + " transactions";
-  document.getElementById("balance-label").textContent = summary.balance >= 0 ? "Positive \u2713" : "Negative \u2717";
 
-  applyFilterRender();
-  renderChart(transactions);
-}
+@app.put("/api/transactions/{tx_id}")
+def edit_transaction(tx_id: int, body: TxIn, user=Depends(current_user)):
+    with db.connect() as c:
+        c.lock_user(user["id"])
+        values = clean_tx(c, user["id"], body)
+        cur = c.execute("UPDATE fv_transactions SET type=?, amount=?, category=?, date=?, description=?, "
+                        "method=?, goal_id=? WHERE id = ? AND user_id = ?", (*values, tx_id, user["id"]))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Transaction not found.")
+        remember_category(c, user["id"], body.type, values[2])
+        check_savings(c, user["id"])
+    return {"ok": True}
 
-function applyFilterRender() {
-  let filtered = allTransactions;
-  if (currentFilter === "income") filtered = allTransactions.filter(t => t.type === "income");
-  if (currentFilter === "expense") filtered = allTransactions.filter(t => t.type === "expense");
-  renderTransactions(filtered);
-  document.getElementById("tx-count").textContent = "\u2014 " + filtered.length + " shown";
-}
 
-function setFilter(type, el) {
-  currentFilter = type;
-  document.querySelectorAll(".filter-pill").forEach(p => p.classList.remove("active"));
-  el.classList.add("active");
-  applyFilterRender();
-}
+@app.delete("/api/transactions/{tx_id}")
+def delete_transaction(tx_id: int, user=Depends(current_user)):
+    with db.connect() as c:
+        c.lock_user(user["id"])
+        cur = c.execute("DELETE FROM fv_transactions WHERE id = ? AND user_id = ?", (tx_id, user["id"]))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Transaction not found.")
+        check_savings(c, user["id"])
+    return {"ok": True}
 
-function applyMonthFilter() {
-  currentMonth = document.getElementById("month-filter").value;
-  loadData();
-}
 
-function exportCSV() {
-  const url = currentMonth ? `/export?month=${currentMonth}` : "/export";
-  window.location.href = url;
-}
+# ---------- categories ----------
 
-function renderTransactions(list) {
-  const el = document.getElementById("tx-list");
-  if (!list.length) {
-    el.innerHTML = '<p class="empty">No transactions found.</p>';
-    return;
-  }
-  el.innerHTML = list.map(t => `
-    <div class="tx-item">
-      <div class="tx-left">
-        <div class="tx-title">${t.title}</div>
-        <div class="tx-meta">${t.date} &nbsp;&bull;&nbsp; ${t.category}</div>
-        <span class="tag tag-${t.type}">${t.type}</span>
-      </div>
-      <div class="tx-right">
-        <div class="tx-amount ${t.type}">${t.type === "income" ? "+" : "-"}${inr(t.amount)}</div>
-        <button class="tx-delete" onclick="deleteTransaction(${t.id})">&#x2715; remove</button>
-      </div>
-    </div>
-  `).join("");
-}
+class CategoryIn(BaseModel):
+    type: Literal["income", "expense", "savings", "withdrawal"]
+    name: str = Field(max_length=60)
 
-function renderChart(transactions) {
-  const cats = {};
-  transactions.filter(t => t.type === "expense").forEach(t => {
-    cats[t.category] = (cats[t.category] || 0) + t.amount;
-  });
-  const labels = Object.keys(cats);
-  const data = Object.values(cats);
-  const colors = ["#a78bfa","#f87171","#34d399","#60a5fa","#fbbf24","#f472b6","#818cf8","#a3e635"];
 
-  if (chart) chart.destroy();
-  chart = new Chart(document.getElementById("chart"), {
-    type: "doughnut",
-    data: {
-      labels: labels.length ? labels : ["No expenses"],
-      datasets: [{ data: data.length ? data : [1], backgroundColor: colors, borderWidth: 0 }]
-    },
-    options: {
-      plugins: {
-        legend: { labels: { color: "#aaa", font: { size: 11 }, boxWidth: 12 } },
-        tooltip: {
-          callbacks: {
-            // ── FIXED: tooltip also uses en-IN ──
-            label: ctx => " " + inr(ctx.parsed)
-          }
-        }
-      },
-      cutout: "65%"
+@app.get("/api/categories")
+def categories(user=Depends(current_user)):
+    with db.connect() as c:
+        custom = c.all("SELECT * FROM fv_categories WHERE user_id = ? ORDER BY name", (user["id"],))
+    return {t: {"all": DEFAULT_CATEGORIES[t] + [r["name"] for r in custom if r["type"] == t],
+                "custom": [{"id": r["id"], "name": r["name"]} for r in custom if r["type"] == t]}
+            for t in finance.TYPES}
+
+
+@app.post("/api/categories")
+def add_category(body: CategoryIn, user=Depends(current_user)):
+    name = text(body.name, 40)
+    if not name:
+        raise HTTPException(422, "Enter a category name.")
+    with db.connect() as c:
+        remember_category(c, user["id"], body.type, name)
+    return {"ok": True}
+
+
+@app.delete("/api/categories/{cat_id}")
+def delete_category(cat_id: int, user=Depends(current_user)):
+    with db.connect() as c:
+        c.execute("DELETE FROM fv_categories WHERE id = ? AND user_id = ?", (cat_id, user["id"]))
+    return {"ok": True}
+
+
+# ---------- summaries ----------
+
+def target_for(c, user, month):
+    row = c.one("SELECT amount FROM fv_targets WHERE user_id = ? AND month = ?", (user["id"], month))
+    return (row["amount"], True) if row else (user["default_target"], False)
+
+
+@app.get("/api/summary")
+def summary(month: str, user=Depends(current_user)):
+    valid_month(month)
+    with db.connect() as c:
+        rows = all_rows(c, user["id"])
+        target, custom_target = target_for(c, user, month)
+        budgets = c.all("SELECT category, amount FROM fv_budgets WHERE user_id = ? ORDER BY category", (user["id"],))
+        series = []
+        for i in range(-5, 1):
+            m = finance.shift_month(month, i)
+            t = finance.totals([r for r in rows if r["date"][:7] == m])
+            upto = finance.balances(user, [r for r in rows if r["date"][:7] <= m])
+            series.append({"month": m, "target": target_for(c, user, m)[0], **t, **upto})
+    in_month = [r for r in rows if r["date"][:7] == month]
+    cats = finance.by_category(in_month)
+    spent = {x["category"]: x["amount"] for x in cats}
+    daily = {}
+    for r in in_month:
+        if r["type"] == "savings":
+            daily[r["date"]] = daily.get(r["date"], 0) + r["amount"]
+    return {
+        "month": month,
+        "current": series[-1],
+        "previous": series[-2],
+        "categories": cats,
+        "highest": cats[0] if cats else None,
+        "lowest": cats[-1] if len(cats) > 1 else None,
+        "series": series,
+        "target": target,
+        "target_is_custom": custom_target,
+        "saved_toward_target": series[-1]["deposits"] - series[-1]["withdrawals"],
+        "daily_savings": daily,
+        "budgets": [{**b, "spent": spent.get(b["category"], 0)} for b in budgets],
+        "recent": [public_tx(r) for r in in_month[:5]],
     }
-  });
-}
 
-async function addTransaction() {
-  const title = document.getElementById("title").value.trim();
-  const amount = parseFloat(document.getElementById("amount").value);
-  const category = document.getElementById("category").value;
-  const type = document.getElementById("type").value;
-  const date = document.getElementById("date").value;
 
-  if (!title || !amount || !date) { alert("Please fill all fields!"); return; }
+@app.get("/api/lifetime")
+def lifetime(user=Depends(current_user)):
+    with db.connect() as c:
+        rows = all_rows(c, user["id"])
+    return {**finance.totals(rows), **finance.balances(user, rows),
+            "months": sorted({r["date"][:7] for r in rows}, reverse=True)}
 
-  await fetch("/transactions", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ title, amount, category, type, date })
-  });
 
-  document.getElementById("title").value = "";
-  document.getElementById("amount").value = "";
-  await loadMonths();
-  loadData();
-}
+@app.get("/api/history")
+def history(granularity: Literal["weekly", "monthly", "yearly"] = "monthly", start: str = Query("", alias="from"),
+            to: str = "", type: str = "", category: str = "", user=Depends(current_user)):
+    start, to = start and valid_date(start), to and valid_date(to)
+    with db.connect() as c:
+        rows = all_rows(c, user["id"])
+    rows = [r for r in rows if (not start or r["date"] >= start) and (not to or r["date"] <= to)
+            and (not type or r["type"] == type) and (not category or r["category"] == category)]
+    return finance.group_periods(rows, granularity)
 
-async function deleteTransaction(id) {
-  await fetch("/transactions/" + id, { method: "DELETE" });
-  loadData();
-}
 
-loadMonths().then(() => loadData());
-</script>
-</body>
-</html>
-"""
+# ---------- targets, budgets, goals ----------
+
+class AmountIn(BaseModel):
+    amount: str | float
+
+
+@app.put("/api/targets/{month}")
+def set_target(month: str, body: AmountIn, user=Depends(current_user)):
+    valid_month(month)
+    value = paise(body.amount, allow_zero=True, label="Target")
+    with db.connect() as c:
+        c.execute("INSERT INTO fv_targets (user_id, month, amount) VALUES (?,?,?) "
+                  "ON CONFLICT (user_id, month) DO UPDATE SET amount = excluded.amount", (user["id"], month, value))
+    return {"ok": True}
+
+
+class BudgetIn(BaseModel):
+    category: str = Field(max_length=60)
+    amount: str | float
+
+
+@app.put("/api/budgets")
+def set_budget(body: BudgetIn, user=Depends(current_user)):
+    category = text(body.category, 40)
+    if not category:
+        raise HTTPException(422, "Choose a category.")
+    with db.connect() as c:
+        c.execute("INSERT INTO fv_budgets (user_id, category, amount) VALUES (?,?,?) "
+                  "ON CONFLICT (user_id, category) DO UPDATE SET amount = excluded.amount",
+                  (user["id"], category, paise(body.amount, label="Limit")))
+    return {"ok": True}
+
+
+@app.delete("/api/budgets")
+def delete_budget(category: str, user=Depends(current_user)):
+    with db.connect() as c:
+        c.execute("DELETE FROM fv_budgets WHERE user_id = ? AND category = ?", (user["id"], category))
+    return {"ok": True}
+
+
+class GoalIn(BaseModel):
+    name: str = Field(max_length=100)
+    target: str | float
+    starting: str | float = 0
+    target_date: Optional[str] = None
+    archived: bool = False
+
+
+def goal_saved(goal, rows):
+    moved = sum(r["amount"] if r["type"] == "savings" else -r["amount"]
+                for r in rows if r["goal_id"] == goal["id"] and r["type"] in ("savings", "withdrawal"))
+    return goal["starting"] + moved
+
+
+def clean_goal(body: GoalIn):
+    name = text(body.name, 60)
+    if not name:
+        raise HTTPException(422, "Name your goal.")
+    return (name, paise(body.target, label="Target"), paise(body.starting or 0, allow_zero=True, label="Already saved"),
+            valid_date(body.target_date) if body.target_date else None, int(body.archived))
+
+
+@app.get("/api/goals")
+def goals(user=Depends(current_user)):
+    with db.connect() as c:
+        items = c.all("SELECT * FROM fv_goals WHERE user_id = ? ORDER BY archived, id", (user["id"],))
+        rows = all_rows(c, user["id"])
+    return [{"id": g["id"], "name": g["name"], "target": g["target"], "starting": g["starting"],
+             "target_date": g["target_date"], "archived": bool(g["archived"]), "saved": goal_saved(g, rows)}
+            for g in items]
+
+
+@app.post("/api/goals")
+def add_goal(body: GoalIn, user=Depends(current_user)):
+    with db.connect() as c:
+        c.lock_user(user["id"])
+        c.execute("INSERT INTO fv_goals (user_id, name, target, starting, target_date, archived) VALUES (?,?,?,?,?,?)",
+                  (user["id"], *clean_goal(body)))
+        check_savings(c, user["id"])
+    return {"ok": True}
+
+
+@app.put("/api/goals/{goal_id}")
+def edit_goal(goal_id: int, body: GoalIn, user=Depends(current_user)):
+    with db.connect() as c:
+        c.lock_user(user["id"])
+        cur = c.execute("UPDATE fv_goals SET name=?, target=?, starting=?, target_date=?, archived=? "
+                        "WHERE id = ? AND user_id = ?", (*clean_goal(body), goal_id, user["id"]))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Goal not found.")
+        check_savings(c, user["id"])
+    return {"ok": True}
+
+
+@app.delete("/api/goals/{goal_id}")
+def delete_goal(goal_id: int, user=Depends(current_user)):
+    with db.connect() as c:
+        c.execute("DELETE FROM fv_goals WHERE id = ? AND user_id = ?", (goal_id, user["id"]))
+    return {"ok": True}
+
+
+# ---------- export / import ----------
+
+def export_range(rows, start, to):
+    start = valid_date(start) if start else min((r["date"] for r in rows), default=date.today().isoformat())
+    to = valid_date(to) if to else max([r["date"] for r in rows] + [date.today().isoformat()])
+    if start > to:
+        raise HTTPException(422, "The start date is after the end date.")
+    return start, to
+
+
+def download(data: bytes, media: str, filename: str):
+    return Response(data, media_type=media, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+@app.get("/api/export.{fmt}")
+def export(fmt: Literal["csv", "pdf"], start: str = Query("", alias="from"), to: str = "",
+           user=Depends(current_user)):
+    with db.connect() as c:
+        rows = all_rows(c, user["id"])
+    start, to = export_range(rows, start, to)
+    name = f"finvault_{start}_to_{to}.{fmt}"
+    if fmt == "csv":
+        chosen = sorted((r for r in rows if start <= r["date"] <= to), key=lambda r: (r["date"], r["id"]))
+        return download(reports.build_csv(chosen), "text/csv; charset=utf-8", name)
+    return download(reports.build_pdf(user, rows, start, to), "application/pdf", name)
+
+
+class ImportIn(BaseModel):
+    csv: str = Field(max_length=2_000_000)
+
+
+OLD_CATEGORIES = {"Transport": "Travel", "Health": "Healthcare"}
+IMPORT_TYPES = {"income": "income", "expense": "expense", "savings deposit": "savings",
+                "savings withdrawal": "withdrawal"}
+
+
+@app.post("/api/import")
+def import_csv(body: ImportIn, user=Depends(current_user)):
+    """Accepts the old tracker's export and FinVault's own. All rows import, or none do."""
+    reader = csv.DictReader(io.StringIO(body.csv.lstrip("\ufeff")))
+    fields = set(reader.fieldnames or [])
+    if not {"Date", "Type", "Category", "Amount"} <= fields:
+        raise HTTPException(422, "The file needs Date, Type, Category and Amount columns.")
+    source_id = "Transaction ID" if "Transaction ID" in fields else "ID"
+    added = skipped = 0
+    with db.connect() as c:
+        c.lock_user(user["id"])
+        for line, row in enumerate(reader, start=2):
+            type_ = IMPORT_TYPES.get((row.get("Type") or "").strip().lower())
+            if not type_:
+                raise HTTPException(422, f"Line {line}: unknown type.")
+            category = text(row.get("Category"), 40) or "Other"
+            category = OLD_CATEGORIES.get(category, category)
+            try:
+                tx = TxIn(type=type_, amount=row.get("Amount") or "", category=category, date=(row.get("Date") or "").strip(),
+                          description=text(row.get("Description") or row.get("Title"), 200),
+                          method=text(row.get("Payment method"), 30))
+                values = clean_tx(c, user["id"], tx)
+            except HTTPException as e:
+                raise HTTPException(422, f"Line {line}: {e.detail}")
+            # Importing the same file again adds nothing.
+            key = "imp-" + hashlib.sha256("|".join(
+                [row.get(source_id) or str(line), *map(str, values[:5])]).encode()).hexdigest()[:40]
+            if insert_tx(c, user["id"], values, key):
+                remember_category(c, user["id"], type_, values[2])
+                added += 1
+            else:
+                skipped += 1
+        check_savings(c, user["id"])
+    return {"added": added, "skipped": skipped}
+
+
+# ---------- frontend ----------
+
+app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+@app.get("/")
+def index():
+    return FileResponse(os.path.join(STATIC, "index.html"), headers={"Cache-Control": "no-cache"})
+
 
 if __name__ == "__main__":
-    init_db()
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))

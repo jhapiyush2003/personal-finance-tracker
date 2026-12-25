@@ -1,0 +1,34 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer components {
+  .card { @apply rounded-md border border-light-outline-variant dark:border-dark-outline-variant bg-light-surface dark:bg-dark-surface; }
+  .muted { @apply text-light-on-surface-variant dark:text-dark-on-surface-variant; }
+  .ink { @apply text-light-on-surface dark:text-dark-on-surface; }
+  .kicker { @apply font-mono text-mono-sm uppercase tracking-wider muted; }
+  .line { @apply border-light-outline-variant dark:border-dark-outline-variant; }
+  .divided { @apply divide-light-outline-variant dark:divide-dark-outline-variant; }
+  .field { @apply w-full rounded border line bg-light-surface dark:bg-dark-surface-container px-3 py-2 font-body text-body-md ink placeholder:text-light-on-surface-variant/60 dark:placeholder:text-dark-on-surface-variant/50 focus:border-light-primary dark:focus:border-dark-primary focus:ring-1 focus:ring-light-primary dark:focus:ring-dark-primary; }
+  select.field { @apply pr-9; }
+  .btn { @apply inline-flex items-center justify-center gap-1.5 rounded border px-3.5 py-2 font-label text-label-lg font-medium transition-all duration-state-change active:translate-y-[0.5px] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary dark:focus-visible:ring-dark-primary disabled:opacity-50; }
+  .btn-primary { @apply btn border-transparent bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary shadow-[inset_0_1px_0_0_rgba(255,255,255,0.28)] hover:bg-light-primary-container dark:hover:bg-dark-primary-container dark:hover:text-white; }
+  .btn-success { @apply btn border-transparent bg-light-secondary dark:bg-dark-secondary text-white dark:text-dark-on-secondary; }
+  .btn-secondary { @apply btn line bg-light-surface dark:bg-dark-surface-container ink hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high; }
+  .btn-danger { @apply btn border-transparent bg-light-error dark:bg-dark-error text-light-on-error dark:text-dark-on-error; }
+  .btn-sm { @apply px-2.5 py-1 text-label-sm; }
+  .icon-btn { @apply p-1.5 rounded border border-transparent muted hover:border-light-outline-variant dark:hover:border-dark-outline-variant; }
+  .chip { @apply rounded border line bg-light-surface-container dark:bg-dark-surface-container px-2 py-0.5 font-mono text-mono-sm muted whitespace-nowrap; }
+  .num { @apply font-mono tabular-nums; }
+  .pos { @apply text-light-secondary dark:text-dark-secondary; }
+  .neg { @apply text-light-error dark:text-dark-error; }
+  .pri { @apply text-light-primary dark:text-dark-primary; }
+  .segment { @apply flex items-center gap-1 rounded border line p-0.5 bg-light-surface-container dark:bg-dark-surface-container; }
+  .seg { @apply px-2.5 py-1 rounded font-mono text-mono-sm muted uppercase; }
+  .seg-on { @apply bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary font-medium; }
+  .th { @apply px-gutter-md py-3 font-mono text-mono-sm uppercase tracking-wider muted font-normal; }
+  .td { @apply px-gutter-md py-3; }
+  .bar { @apply h-1.5 rounded-full bg-light-surface-container-high dark:bg-dark-surface-container-high overflow-hidden; }
+}
+
+.material-symbols-outlined { font-family: 'Material Symbols Outlined'; display: inline-block; width: 1em; height: 1em; line-height: 1; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; font-feature-settings: 'liga'; -webkit-font-smoothing: antialiased; }

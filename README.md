@@ -1,49 +1,49 @@
-Personal Finance Tracker
-Full-stack finance tracker — FastAPI + PostgreSQL (Render) with Chart.js frontend.
+# FinVault — personal savings and expense tracker
 
-Deploy to Render (Free) — Step by Step
-Step 1 — Push these files to your GitHub repo
-Make sure your repo has:
+FastAPI + PostgreSQL (SQLite locally), with the FinVault (Stitch) design. No CDN needed at runtime.
 
-finance_tracker.py   ← your main app (already done)
-requirements.txt     ← NEW (add this)
-render.yaml          ← NEW (add this)
-Step 2 — Create a free Render account
-Go to https://render.com and sign up with GitHub.
+## Run on your computer
+    pip install -r requirements.txt
+    python finance_tracker.py
+Open http://localhost:8000 and create an account. Data is kept in `finvault.db`; back that file up.
 
-Step 3 — New Web Service
-Click New → Web Service
-Connect your personal-finance-tracker GitHub repo
-Fill in:
-Name: personal-finance-tracker
-Runtime: Python 3
-Build Command: pip install -r requirements.txt
-Start Command: python finance_tracker.py
-Click Create Web Service
-Step 4 — Add a Free PostgreSQL Database
-Click New → PostgreSQL
-Name: finance-db
-Plan: Free
-Click Create Database
-Copy the Internal Database URL
-Step 5 — Link DB to your Web Service
-Go to your Web Service → Environment
-Add environment variable:
-Key: DATABASE_URL
-Value: paste the Internal Database URL
-Click Save — Render will redeploy automatically
-Step 6 — Done!
-Your live URL will be: https://personal-finance-tracker-2-qnb1.onrender.com/
+## Deploy: frontend on Vercel, backend on Render
+`vercel.json` serves the screens from Vercel and forwards `/api/...` to the Render service, so the
+browser only ever talks to one address (no CORS setup, and the sign-in cookie works normally).
 
-Note: Free Render services sleep after 15 min of inactivity and take ~30s to wake up. This is fine for a portfolio project.
+1. Download any records from your current site as CSV: `https://<your-site>/export`.
+2. Create a PostgreSQL database that does not expire (for example Neon, Singapore region) and copy
+   its connection string.
+3. Push this folder to your GitHub repo.
+4. **Render** (backend): set the environment variable `DATABASE_URL` to the connection string.
+   Build `pip install -r requirements.txt`, start `python finance_tracker.py`. Deploy it first.
+5. **Vercel** (frontend): if your Render address is not `personal-finance-tracker-2-qnb1.onrender.com`,
+   change it in `vercel.json`. Import the repo and leave the build settings to `vercel.json`.
+6. Open the Vercel address, create your account, then Settings → Import CSV.
 
-Tech Stack
-Backend: Python, FastAPI, PostgreSQL (prod) / SQLite (local)
-Frontend: HTML, CSS, JavaScript, Chart.js
-Hosting: Render (free tier)
-Run Locally
-pip install -r requirements.txt
-python finance_tracker.py
-# Open https://personal-finance-tracker-2-qnb1.onrender.com/
-Author
-Piyush Jha — LinkedIn | Portfolio
+A free Render service sleeps after 15 idle minutes and takes about a minute to wake.
+
+## Money rules
+- Net savings = income − expenses
+- Available balance = opening balance + income − expenses − savings deposits + savings withdrawals
+- Savings balance = opening savings + savings deposits − savings withdrawals
+- Savings percentage = net savings ÷ income
+- Deposits and withdrawals are your own money moving; they are never income or expense.
+
+## Admin
+Forgotten password (no email is sent by the app): `python manage.py reset-password you@example.com`
+with the same `DATABASE_URL` as the server.
+
+## Development
+    pip install -r requirements-dev.txt && python -m pytest -q
+Styles: after changing classes in `static/app.js`, rebuild `static/app.css` (Tailwind 3):
+
+    npm i tailwindcss@3 @tailwindcss/forms @tailwindcss/container-queries
+    npx tailwindcss -c frontend/tailwind.config.js -i frontend/input.css -o static/app.css --minify
+
+## Limits
+- PDF text is rendered for Latin and Devanagari scripts; other scripts may show as boxes.
+- One currency (INR).
+
+## Credits
+Piyush Jha. Fonts and Chart.js are bundled under their own licences (OFL, DejaVu, Apache 2.0, MIT).
